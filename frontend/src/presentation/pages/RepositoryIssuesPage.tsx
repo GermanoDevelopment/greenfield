@@ -18,6 +18,7 @@ import {
   type ApiGitHubIssueOut,
   type ApiBountyOut,
 } from '../../services/api';
+import { pointsToMicroUsdc } from '../../lib/currency';
 
 // Cada issue rastreada corresponde a uma pontuação fixa, sem valor monetário associado
 const ISSUE_POINTS = 120;
@@ -269,9 +270,22 @@ export const RepositoryIssuesPage: React.FC = () => {
                           <Clock className="w-3.5 h-3.5" /> Em Revisão PR
                         </span>
                       )}
-                      {status === 'COMPLETED' && (
+                      {status === 'CLAIMABLE' && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-emerald-950/40 text-emerald-300 border border-emerald-500/40">
+                          <CheckCircle2 className="w-3.5 h-3.5" /> Mergeado, aguardando pagamento
+                        </span>
+                      )}
+                      {status === 'CLAIMED' && (
                         <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-purple-950/40 text-purple-300 border border-purple-500/40">
                           <CheckCircle2 className="w-3.5 h-3.5" /> Concluído & Pago
+                        </span>
+                      )}
+                      {status === 'CLAIM_FAILED' && (
+                        <span
+                          title={linkedBounty?.claim_error ?? undefined}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-red-950/40 text-red-300 border border-red-500/40"
+                        >
+                          <Clock className="w-3.5 h-3.5" /> Falha no pagamento
                         </span>
                       )}
                     </div>
@@ -318,7 +332,7 @@ export const RepositoryIssuesPage: React.FC = () => {
                             issue_number: issue.number,
                             issue_title: issue.title,
                             issue_body: issue.body,
-                            amount_usdc: points,
+                            amount_usdc: pointsToMicroUsdc(points),
                             points: points,
                             status: 'OPEN',
                             escrow_pda: null,
@@ -350,7 +364,7 @@ export const RepositoryIssuesPage: React.FC = () => {
                             issue_number: issue.number,
                             issue_title: issue.title,
                             issue_body: issue.body,
-                            amount_usdc: points,
+                            amount_usdc: pointsToMicroUsdc(points),
                             points: points,
                             status: 'ASSIGNED',
                             escrow_pda: null,
@@ -374,7 +388,7 @@ export const RepositoryIssuesPage: React.FC = () => {
                       </span>
                     )}
 
-                    {status === 'COMPLETED' && linkedBounty?.tx_signature && (
+                    {status === 'CLAIMED' && linkedBounty?.tx_signature && (
                       <a
                         href={`https://explorer.solana.com/tx/${linkedBounty.tx_signature}?cluster=devnet`}
                         target="_blank"

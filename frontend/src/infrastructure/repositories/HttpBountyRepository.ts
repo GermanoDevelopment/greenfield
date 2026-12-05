@@ -1,6 +1,18 @@
 import type { IBountyRepository } from '../../core/domain/ports';
-import type { Bounty, BountyStatus, Proposal, User } from '../../core/domain/types';
+import type { Bounty, BountyStatus, Proposal, User, Repository } from '../../core/domain/types';
+import { microUsdcToUsdc, pointsToUsdc } from '../../lib/currency';
 import { greenfieldApi, type ApiBountyOut, type ApiUserOut } from '../../services/api';
+
+function parseRepoFromIssueUrl(url?: string): { owner: string; name: string } {
+  if (!url) return { owner: 'greenfield', name: 'repo' };
+  try {
+    const match = url.match(/(?:github\.com|api\.github\.com\/repos)\/([^\/]+)\/([^\/]+)/);
+    if (match) {
+      return { owner: match[1], name: match[2] };
+    }
+  } catch {}
+  return { owner: 'greenfield', name: 'repo' };
+}
 
 function mapApiUserToDomain(user?: ApiUserOut): User | undefined {
   if (!user) return undefined;
@@ -23,8 +35,12 @@ function mapApiStatusToDomain(status: string): BountyStatus {
       return 'ASSIGNED';
     case 'SUBMITTED':
       return 'PR_OPEN';
-    case 'COMPLETED':
+    case 'CLAIMABLE':
+      return 'CLAIMABLE';
+    case 'CLAIMED':
       return 'CLAIMED';
+    case 'CLAIM_FAILED':
+      return 'CLAIM_FAILED';
     case 'CANCELLED':
       return 'CANCELLED';
     default:
@@ -32,9 +48,23 @@ function mapApiStatusToDomain(status: string): BountyStatus {
   }
 }
 
+// Merge verified: the reward is unlocked whether or not it has been paid yet.
+const MERGED_STATUSES = new Set(['CLAIMABLE', 'CLAIMED', 'CLAIM_FAILED']);
+
 function mapApiBountyToDomain(api: ApiBountyOut): Bounty {
-  const usdcAmount = api.amount_usdc ? api.amount_usdc / 1_000_000 : api.points / 100;
+  const usdcAmount = api.amount_usdc ? microUsdcToUsdc(api.amount_usdc) : pointsToUsdc(api.points);
   const domainStatus = mapApiStatusToDomain(api.status);
+  const repoInfo = parseRepoFromIssueUrl(api.issue_url);
+
+  const repository: Repository = {
+    id: String(api.repository_id || api.project_id || 1),
+    github_repository_id: api.repository_id || 1,
+    owner: repoInfo.owner,
+    name: repoInfo.name,
+    github_url: `https://github.com/${repoInfo.owner}/${repoInfo.name}`,
+    maintainer_user_id: String(api.issuer_id),
+    approved_for_round: true,
+  };
 
   const proposals: Proposal[] = (api.applicants || []).map((app) => ({
     id: String(app.id),
@@ -58,9 +88,10 @@ function mapApiBountyToDomain(api: ApiBountyOut): Bounty {
       title: api.issue_title || 'GitHub Issue',
       description: api.issue_body || undefined,
       url: api.issue_url,
-      status: api.status === 'COMPLETED' ? 'CLOSED' : 'OPEN',
+      status: MERGED_STATUSES.has(api.status) ? 'CLOSED' : 'OPEN',
     },
     repository_id: String(api.repository_id || api.project_id),
+    repository,
     maintainer_id: String(api.issuer_id),
     maintainer: mapApiUserToDomain(api.issuer),
     developer_id: api.hunter_id ? String(api.hunter_id) : undefined,
@@ -79,7 +110,7 @@ function mapApiBountyToDomain(api: ApiBountyOut): Bounty {
           title: `Fix #${api.issue_number || api.id}`,
           url: api.pr_url,
           author_github_username: api.hunter?.username || 'hunter',
-          merged: api.status === 'COMPLETED',
+          merged: MERGED_STATUSES.has(api.status),
           merged_at: api.claimed_at || undefined,
         }
       : undefined,

@@ -27,17 +27,6 @@ def mock_escrow_funded(monkeypatch):
 
 
 @pytest.fixture
-def mock_github_pr_merged(monkeypatch):
-    merged = {"result": True}
-
-    async def fake_pr_merged(pr_url: str) -> bool | None:
-        return merged["result"]
-
-    monkeypatch.setattr(github_service, "is_pr_merged", fake_pr_merged)
-    return merged
-
-
-@pytest.fixture
 async def project(client, auth_headers):
     resp = await client.post(
         "/api/v1/projects",
@@ -109,7 +98,8 @@ async def test_full_bounty_lifecycle(
     # issuer completes (PR merged mocked as True)
     resp = await client.post(f"/api/v1/bounties/{bounty_id}/complete", headers=auth_headers)
     assert resp.status_code == 200
-    assert resp.json()["status"] == "COMPLETED"
+    # No wallet linked: merge verified, payment still pending.
+    assert resp.json()["status"] == "CLAIMABLE"
 
 
 async def test_complete_requires_merged_pr(
@@ -149,7 +139,7 @@ async def test_invalid_transition_cancelled_to_assigned(client, auth_headers, bo
     assert resp.status_code in (401, 409)
 
 
-async def test_completed_bounty_is_terminal(
+async def test_claimable_bounty_cannot_be_cancelled(
     client, auth_headers, hunter_headers, bounty, mock_github_pr_merged
 ):
     bounty_id = bounty["id"]
@@ -170,7 +160,7 @@ async def test_list_bounties_filter_status(client, auth_headers, bounty):
     assert resp.status_code == 200
     assert len(resp.json()) == 1
 
-    resp = await client.get("/api/v1/bounties?status=COMPLETED")
+    resp = await client.get("/api/v1/bounties?status=CLAIMED")
     assert resp.json() == []
 
 

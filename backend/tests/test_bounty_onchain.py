@@ -206,6 +206,7 @@ async def test_complete_bounty_calls_approve_claim_onchain(
     mock_onchain_calls,
     mock_github_pr_merged,
 ):
+    mock_github_pr_merged["author_id"] = 222
     bounty_id = onchain_bounty["id"]
     await client.post(f"/api/v1/bounties/{bounty_id}/assign", headers=hunter_wallet_headers)
     await client.post(
@@ -216,7 +217,7 @@ async def test_complete_bounty_calls_approve_claim_onchain(
 
     resp = await client.post(f"/api/v1/bounties/{bounty_id}/complete", headers=issuer_headers)
     assert resp.status_code == 200
-    assert resp.json()["status"] == "COMPLETED"
+    assert resp.json()["status"] == "CLAIMABLE"
 
     onchain_names = [name for name, _ in mock_onchain_calls]
     assert "assign_developer_onchain" in onchain_names
@@ -232,6 +233,7 @@ async def test_record_claim_requires_onchain_confirmation(
     mock_github_pr_merged,
     monkeypatch,
 ):
+    mock_github_pr_merged["author_id"] = 222
     bounty_id = onchain_bounty["id"]
     await client.post(f"/api/v1/bounties/{bounty_id}/assign", headers=hunter_wallet_headers)
     await client.post(
@@ -277,6 +279,7 @@ async def test_record_claim_forbidden_for_non_hunter(
     mock_onchain_calls,
     mock_github_pr_merged,
 ):
+    mock_github_pr_merged["author_id"] = 222
     bounty_id = onchain_bounty["id"]
     await client.post(f"/api/v1/bounties/{bounty_id}/assign", headers=hunter_wallet_headers)
     await client.post(

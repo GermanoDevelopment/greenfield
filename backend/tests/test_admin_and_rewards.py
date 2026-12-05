@@ -90,9 +90,10 @@ async def test_non_owner_non_admin_cannot_update_reward(
 
 
 async def test_solinpy_payout_on_complete(
-    client, auth_headers, hunter_headers, open_bounty_fixture
+    client, auth_headers, hunter_headers, open_bounty_fixture, mock_github_pr_merged, custodial
 ):
     bounty_id = open_bounty_fixture["id"]
+    mock_github_pr_merged["body"] = "Closes #10"
 
     # 1. Hunter configures a Solana wallet
     wallet_addr = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
@@ -107,19 +108,16 @@ async def test_solinpy_payout_on_complete(
     )
 
     # 3. Complete bounty (PR merged)
-    with (
-        patch("app.services.github_service.is_pr_merged", AsyncMock(return_value=True)),
-        patch(
-            "app.services.solana_service.execute_bounty_payout",
-            AsyncMock(return_value="tx_sig_test_solinpy_abc123"),
-        ),
+    with patch(
+        "app.services.solana_service.execute_bounty_payout",
+        AsyncMock(return_value="tx_sig_test_solinpy_abc123"),
     ):
         complete_resp = await client.post(
             f"/api/v1/bounties/{bounty_id}/complete", headers=auth_headers
         )
         assert complete_resp.status_code == 200
         data = complete_resp.json()
-        assert data["status"] == "COMPLETED"
+        assert data["status"] == "CLAIMED"
         assert data["tx_signature"] == "tx_sig_test_solinpy_abc123"
         assert data["claimed_at"] is not None
 
@@ -141,9 +139,10 @@ async def test_admin_stats_and_permissions(client, admin_headers, hunter_headers
 
 
 async def test_admin_review_submission_reject_and_approve(
-    client, admin_headers, hunter_headers, open_bounty_fixture, mock_github_pr_merged
+    client, admin_headers, hunter_headers, open_bounty_fixture, mock_github_pr_merged, custodial
 ):
     bounty_id = open_bounty_fixture["id"]
+    mock_github_pr_merged["body"] = "Closes #10"
 
     # Hunter configures wallet and submits
     wallet_addr = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
@@ -203,5 +202,5 @@ async def test_admin_review_submission_reject_and_approve(
         )
         assert approve_resp.status_code == 200
         approved_data = approve_resp.json()
-        assert approved_data["status"] == "COMPLETED"
+        assert approved_data["status"] == "CLAIMED"
         assert approved_data["tx_signature"] == "tx_sig_admin_approved_123"

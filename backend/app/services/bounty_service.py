@@ -1,6 +1,9 @@
-from datetime import UTC, datetime
+import logging
+import re
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -15,6 +18,8 @@ from app.db.base import (
 )
 from app.schemas.bounty import BOUNTY_TRANSITIONS, BountyStatus
 from app.services import github_service, solana_service
+
+logger = logging.getLogger("greenfield.bounty_service")
 
 
 async def get_bounty(session: AsyncSession, bounty_id: int) -> BountyModel:
@@ -158,26 +163,40 @@ async def list_bounties(
     project_id: int | None = None,
     hunter_id: int | None = None,
     repository_id: int | None = None,
-) -> list[BountyModel]:
+    limit: int | None = None,
+    offset: int = 0,
+) -> tuple[list[BountyModel], int]:
+    """Retorna a página pedida e o total de bounties que atendem aos filtros."""
+    filters = []
+    if status is not None:
+        filters.append(BountyModel.status == status.value)
+    if project_id is not None:
+        filters.append(BountyModel.project_id == project_id)
+    if hunter_id is not None:
+        filters.append(BountyModel.hunter_id == hunter_id)
+    if repository_id is not None:
+        filters.append(BountyModel.repository_id == repository_id)
+
+    total = (
+        await session.execute(select(func.count()).select_from(BountyModel).where(*filters))
+    ).scalar_one()
+
     stmt = (
         select(BountyModel)
+        .where(*filters)
         .options(
             selectinload(BountyModel.issuer),
             selectinload(BountyModel.hunter),
             selectinload(BountyModel.applicants).selectinload(BountyApplicantModel.user),
         )
-        .order_by(BountyModel.created_at.desc())
+        # id breaks ties so pages are stable when created_at collides.
+        .order_by(BountyModel.created_at.desc(), BountyModel.id.desc())
+        .offset(offset)
     )
-    if status is not None:
-        stmt = stmt.where(BountyModel.status == status.value)
-    if project_id is not None:
-        stmt = stmt.where(BountyModel.project_id == project_id)
-    if hunter_id is not None:
-        stmt = stmt.where(BountyModel.hunter_id == hunter_id)
-    if repository_id is not None:
-        stmt = stmt.where(BountyModel.repository_id == repository_id)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     result = await session.execute(stmt)
-    return list(result.scalars().all())
+    return list(result.scalars().all()), total
 
 
 async def apply_to_bounty(
@@ -316,16 +335,118 @@ async def assign_bounty(
     return bounty
 
 
+def _references_issue(text: str, owner: str, repo: str, number: int) -> bool:
+    """True se o texto cita a issue: `#N`, `owner/repo#N` ou a URL da issue."""
+    patterns = (
+        rf"(?<![\w/#])#{number}\b",
+        rf"(?<![\w.-]){re.escape(owner)}/{re.escape(repo)}#{number}\b",
+        rf"github\.com/{re.escape(owner)}/{re.escape(repo)}/issues/{number}\b",
+    )
+    return any(re.search(p, text, re.IGNORECASE) for p in patterns)
+
+
+def check_pr_binding(bounty: BountyModel, hunter: UserModel, pr: dict) -> None:
+    """Regras de vínculo PR→bounty (#28): mesmo repositório da issue, autor = hunter
+    (pelo id do GitHub, estável a renomeações) e o PR cita a issue."""
+    issue = github_service.parse_issue_url(bounty.issue_url)
+    if issue is None:
+        raise ValidationError("Bounty issue URL is not a GitHub issue")
+    owner, repo, number = issue
+
+    if (pr.get("base_repo") or "").lower() != f"{owner}/{repo}".lower():
+        raise ValidationError(f"Pull request must target {owner}/{repo}")
+    if not hunter.github_id or hunter.github_id <= 0:
+        raise ValidationError("Link your GitHub account before submitting a pull request")
+    if pr.get("author_id") != hunter.github_id:
+        raise ValidationError("Pull request must be authored by the assigned hunter")
+    text = f"{pr.get('title', '')}\n{pr.get('body', '')}"
+    if not _references_issue(text, owner, repo, number):
+        raise ValidationError(f"Pull request must reference issue #{number}")
+
+
+async def _fetch_pr_or_conflict(pr_url: str) -> dict:
+    pr = await github_service.fetch_pull_request(pr_url)
+    if pr is None:
+        raise ConflictError("Could not verify the pull request on GitHub")
+    return pr
+
+
 async def submit_bounty(
     session: AsyncSession, bounty: BountyModel, hunter: UserModel, pr_url: str
 ) -> BountyModel:
     if bounty.hunter_id != hunter.id:
         raise ForbiddenError("Only the assigned hunter can submit a PR")
+
+    pr = await _fetch_pr_or_conflict(pr_url)
+    check_pr_binding(bounty, hunter, pr)
+    if pr.get("state") == "closed" and not pr.get("merged"):
+        raise ValidationError("Pull request was closed without being merged")
+
+    canonical_url = pr.get("html_url") or pr_url
+    taken = await session.execute(
+        select(BountyModel.id).where(
+            BountyModel.pr_url == canonical_url, BountyModel.id != bounty.id
+        )
+    )
+    if taken.scalar_one_or_none() is not None:
+        raise ConflictError("This pull request is already linked to another bounty")
+
     _transition(bounty, BountyStatus.SUBMITTED)
-    bounty.pr_url = str(pr_url)
+    bounty.pr_url = canonical_url
     await session.commit()
     await session.refresh(bounty)
     return bounty
+
+
+# A payout waits up to 30s for confirmation (solana_service._confirm_signature); the lease
+# is longer than that, so a live payout keeps its lease and a crashed one frees it soon.
+PAYOUT_LEASE_SECONDS = 120
+
+
+async def reserve_payout(
+    session: AsyncSession,
+    bounty: BountyModel,
+    *,
+    from_statuses: Sequence[BountyStatus],
+    to_status: BountyStatus | None = None,
+) -> None:
+    """Atomically take the exclusive right to pay (or approve) a bounty.
+
+    Every path that starts a payout goes through here: completing a bounty, retrying a
+    failed one, and paying a CLAIMABLE one after the hunter links a wallet. One conditional
+    UPDATE checks the expected status and that nobody else holds an unexpired lease, then
+    moves to `to_status` (if given) and takes the lease. Exactly one concurrent caller wins;
+    the others get a 409 and must not pay.
+
+    The caller owns the transaction and must release the lease in the same commit that
+    records the outcome (`release_payout`). A holder that crashes mid-payout frees the
+    bounty once the lease expires.
+
+    Note for retries: a lease that expired because a confirmation timed out does not say
+    whether that transaction landed. Check the earlier signature before paying again.
+    """
+    now = datetime.now(UTC)
+    values: dict = {"payout_lease_until": now + timedelta(seconds=PAYOUT_LEASE_SECONDS)}
+    if to_status is not None:
+        values["status"] = to_status.value
+    result = await session.execute(
+        update(BountyModel)
+        .where(
+            BountyModel.id == bounty.id,
+            BountyModel.status.in_([status.value for status in from_statuses]),
+            or_(BountyModel.payout_lease_until.is_(None), BountyModel.payout_lease_until < now),
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise ConflictError("A payout for this bounty is already in progress or it changed state")
+    await session.refresh(bounty, attribute_names=["status", "updated_at", "payout_lease_until"])
+
+
+def release_payout(bounty: BountyModel) -> None:
+    """Give the lease back. Call it before the commit that records how the payout ended."""
+    bounty.payout_lease_until = None
 
 
 async def complete_bounty(
@@ -333,41 +454,75 @@ async def complete_bounty(
 ) -> BountyModel:
     if bounty.issuer_id != actor.id and actor.role != "ADMIN":
         raise ForbiddenError("Only the bounty issuer or an admin can complete it")
+    # Only from SUBMITTED: CLAIM_FAILED -> CLAIMABLE is a valid transition, but it
+    # belongs to the payout retry flow (#24), not to completing the bounty again.
+    if bounty.status != BountyStatus.SUBMITTED.value:
+        raise ConflictError(f"Cannot complete bounty with status {bounty.status}")
     if not bounty.pr_url:
         raise ConflictError("Bounty has no PR submitted")
 
-    merged = await github_service.is_pr_merged(bounty.pr_url)
-    if merged is None:
-        raise ConflictError("Could not verify PR status on GitHub")
-    if not merged:
+    pr = await _fetch_pr_or_conflict(bounty.pr_url)
+    # Re-check on merge: the PR may have been edited or retargeted since submission.
+    hunter = await session.get(UserModel, bounty.hunter_id) if bounty.hunter_id else None
+    if hunter is None:
+        raise ConflictError("Bounty has no assigned hunter")
+    check_pr_binding(bounty, hunter, pr)
+    if not pr.get("merged"):
         raise ValidationError("Pull request is not merged yet")
 
-    _transition(bounty, BountyStatus.COMPLETED)
+    await reserve_payout(
+        session,
+        bounty,
+        from_statuses=[BountyStatus.SUBMITTED],
+        to_status=BountyStatus.CLAIMABLE,
+    )
 
-    # Invariant 1: Approve claim on-chain unlocks developer's own claim transaction
     if solana_service.is_onchain_enabled():
+        # Escrow mode, Invariant 1: approve_claim unlocks the developer's own claim
+        # transaction; the bounty becomes CLAIMED when that claim is reported.
         await _run_onchain_or_rollback(
             session,
             lambda: solana_service.approve_claim_onchain(bounty.id),
         )
+        release_payout(bounty)
+        await session.commit()
     else:
-        # Execute on-chain payout via Solinpy if hunter has wallet registered (legacy/fallback mode)
-        if bounty.hunter_id:
-            hunter = await session.get(UserModel, bounty.hunter_id)
-            if hunter and hunter.wallet:
-                try:
-                    tx_sig = await solana_service.execute_bounty_payout(
-                        destination_wallet=hunter.wallet,
-                        amount_micro_usdc=bounty.amount_usdc,
-                    )
-                    bounty.tx_signature = tx_sig
-                    bounty.claimed_at = datetime.now(UTC)
-                except Exception:
-                    pass
+        # Custodial mode: record CLAIMABLE first, so the verified merge survives
+        # whatever happens to the payment, then try to pay.
+        await session.commit()
+        await _pay_custodial(session, bounty, hunter)
 
-    await session.commit()
     await session.refresh(bounty)
     return bounty
+
+
+async def _pay_custodial(session: AsyncSession, bounty: BountyModel, hunter: UserModel) -> None:
+    """Paga do tesouro e move CLAIMABLE -> CLAIMED, ou -> CLAIM_FAILED com o motivo.
+
+    Quem chama já reservou o pagamento (`reserve_payout`). Sem carteira do hunter ou sem
+    tesouro configurado, nada é tentado e a bounty fica CLAIMABLE. Em qualquer desfecho a
+    reserva é devolvida no mesmo commit que grava o resultado.
+    """
+    if not hunter.wallet or not solana_service.is_custodial_enabled():
+        release_payout(bounty)
+        await session.commit()
+        return
+    try:
+        tx_sig = await solana_service.execute_bounty_payout(
+            destination_wallet=hunter.wallet,
+            amount_micro_usdc=bounty.amount_usdc,
+        )
+    except Exception as e:
+        logger.exception("Custodial payout failed for bounty %s", bounty.id)
+        _transition(bounty, BountyStatus.CLAIM_FAILED)
+        bounty.claim_error = (str(e) or type(e).__name__)[:512]
+    else:
+        _transition(bounty, BountyStatus.CLAIMED)
+        bounty.tx_signature = tx_sig
+        bounty.claimed_at = datetime.now(UTC)
+        bounty.claim_error = None
+    release_payout(bounty)
+    await session.commit()
 
 
 async def cancel_bounty(
@@ -394,13 +549,16 @@ async def record_claim(
     if bounty.hunter_id != actor.id and actor.role != "ADMIN":
         raise ForbiddenError("Only the assigned developer or an admin can report a claim")
 
-    if solana_service.is_onchain_enabled():
-        try:
-            account = await solana_service.get_bounty_account(bounty.id)
-        except solana_service.SolanaServiceError as e:
-            raise ConflictError(f"Could not verify claim on-chain: {e}") from e
-        if account is None or account["status"] != solana_service.BOUNTY_STATUS_CLAIMED:
-            raise ValidationError("The claim transaction has not been confirmed on-chain yet")
+    # In custodial mode the platform pays and records the transaction itself;
+    # accepting a reported signature there would mark unverified payments as paid.
+    if not solana_service.is_onchain_enabled():
+        raise ConflictError("Claims are only reported in escrow mode")
+    try:
+        account = await solana_service.get_bounty_account(bounty.id)
+    except solana_service.SolanaServiceError as e:
+        raise ConflictError(f"Could not verify claim on-chain: {e}") from e
+    if account is None or account["status"] != solana_service.BOUNTY_STATUS_CLAIMED:
+        raise ValidationError("The claim transaction has not been confirmed on-chain yet")
 
     _transition(bounty, BountyStatus.CLAIMED)
     bounty.tx_signature = tx_signature
@@ -450,13 +608,7 @@ async def get_admin_stats(session: AsyncSession) -> dict:
     all_bounties = list(bounties_res.scalars().all())
 
     total_bounties = len(all_bounties)
-    bounties_by_status = {
-        BountyStatus.OPEN.value: 0,
-        BountyStatus.ASSIGNED.value: 0,
-        BountyStatus.SUBMITTED.value: 0,
-        BountyStatus.COMPLETED.value: 0,
-        BountyStatus.CANCELLED.value: 0,
-    }
+    bounties_by_status = {status.value: 0 for status in BountyStatus}
     total_allocated_micro = 0
     total_paid_micro = 0
 
@@ -465,7 +617,7 @@ async def get_admin_stats(session: AsyncSession) -> dict:
             bounties_by_status[b.status] += 1
         if b.status not in (BountyStatus.CANCELLED.value,):
             total_allocated_micro += b.amount_usdc
-        if b.status == BountyStatus.COMPLETED.value:
+        if b.status == BountyStatus.CLAIMED.value:
             total_paid_micro += b.amount_usdc
 
     return {
@@ -492,8 +644,7 @@ async def record_incoming_github_issue(
     import json
 
     stmt = select(RepositoryModel).where(
-        (RepositoryModel.github_repo == repo_full_name)
-        | (RepositoryModel.github_name == repo_full_name.split("/")[-1])
+        func.lower(RepositoryModel.github_repo) == repo_full_name.lower()
     )
     repo = (await session.execute(stmt)).scalars().first()
     if not repo:

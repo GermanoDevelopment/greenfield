@@ -2,6 +2,9 @@
 
 > Turn open source contributions into USDC rewards on Solana.
 
+> [!IMPORTANT]
+> Greenfield is an **MVP built for a Solana hackathon**. It does not pay anyone yet: payouts run on devnet for demos only. **Contributing code to this repository is unpaid**, and the issues here are our MVP backlog, not bounties. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 Greenfield links **GitHub issues** to **bounties**. Maintainers price an issue, contributors apply and open a PR, and a **confirmed merge** pays USDC to the contributor's wallet.
 
 ```mermaid
@@ -16,6 +19,16 @@ flowchart LR
 ```
 
 Repository: [github.com/GermanoDevelopment/greenfield](https://github.com/GermanoDevelopment/greenfield)
+
+## Project status
+
+Greenfield is built to reward people who contribute to **open source projects listed on the Greenfield platform**. A maintainer of one of those projects funds a bounty on an issue, and the contributor who gets the PR merged receives the USDC.
+
+That is separate from contributing to Greenfield itself:
+
+- **This repository is not a listed project.** Its issues (the `[backend]`, `[frontend]` and `[contracts]` backlog) are tasks for our MVP. They carry no bounty and no reward.
+- **No real payouts yet.** The MVP runs on Solana devnet. Nobody is being paid, and no real funds are held.
+- **Contributions are welcome as volunteer work.** Read [CONTRIBUTING.md](CONTRIBUTING.md) first.
 
 ## Stack
 
@@ -98,7 +111,7 @@ The `.env.example` files work out of the box.
 - `CORS_ORIGINS`: allowed frontend origins. Defaults to ports `5173` and `3000`.
 - `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_REDIRECT_URI`: GitHub OAuth.
 - `GITHUB_WEBHOOK_SECRET`: HMAC secret for the webhook. **Required:** if empty, every webhook is rejected with `403`.
-- `GITHUB_TOKEN`: token for GitHub API calls when the user has none.
+- `GITHUB_TOKEN`: token for GitHub API calls when the user has none. **Set it outside local dev:** submit and complete query the GitHub API, and unauthenticated calls are capped at 60 per hour per IP, after which they fail with `409 Could not verify the pull request on GitHub`.
 - `ENABLE_DEV_LOGIN` (default `false`): enables `POST /auth/dev-login`, which logs in as any username with no password, for local demos only. Even when `true`, it stays off while GitHub OAuth is configured. Never enable it on a shared deployment.
 - `ADMIN_GITHUB_USERNAMES`: GitHub usernames that become ADMIN on OAuth login. Empty by default.
 - `SOLANA_RPC_URL`: defaults to devnet.
@@ -118,13 +131,31 @@ Limits are kept in memory per process, so each worker or replica counts separate
 
 ## How it works
 
-A bounty moves `OPEN → ASSIGNED → SUBMITTED → COMPLETED`. It can be `CANCELLED` from any non-final state, and a rejected PR sends it back from `SUBMITTED` to `ASSIGNED`. `COMPLETED` and `CANCELLED` are final.
+```mermaid
+stateDiagram-v2
+    [*] --> OPEN
+    OPEN --> ASSIGNED
+    ASSIGNED --> SUBMITTED: PR submitted
+    SUBMITTED --> ASSIGNED: PR rejected
+    SUBMITTED --> CLAIMABLE: merge verified
+    CLAIMABLE --> CLAIMED: payment confirmed on-chain
+    CLAIMABLE --> CLAIM_FAILED: custodial payout failed
+    CLAIM_FAILED --> CLAIMABLE: retry
+    OPEN --> CANCELLED
+    ASSIGNED --> CANCELLED
+    SUBMITTED --> CANCELLED
+    CLAIMED --> [*]
+    CANCELLED --> [*]
+```
 
-It completes when the GitHub webhook reports a merged PR, or when the issuer or an admin calls `POST /bounties/{id}/complete`. Either way the backend verifies the merge first.
+A verified merge moves the bounty to `CLAIMABLE`: the reward is unlocked but not paid yet. It only becomes `CLAIMED` once a payment transaction is confirmed on-chain, and its signature is in `tx_signature`. A failed custodial payout moves it to `CLAIM_FAILED`, with the reason in `claim_error`. `CLAIMED` and `CANCELLED` are final, and a bounty can no longer be cancelled once its merge is verified.
+
+The merge is verified when the GitHub webhook reports a merged PR, or when the issuer or an admin calls `POST /bounties/{id}/complete`. Either way the backend checks the PR on GitHub first.
 
 Rules:
 
 - **Merge required.** If the backend cannot verify the merge, the bounty does not complete.
+- **PR bound to the bounty.** On submit and again on merge, the PR must target the issue's repository, be authored by the assigned hunter (matched by GitHub account id, so the hunter needs a linked GitHub account) and reference the issue in its title or body (`#N`, `owner/repo#N` or the issue URL). A PR closed without merge is refused, and one PR can back only one bounty.
 - **Frozen reward.** The reward can only change while `OPEN`.
 - **One payout per issue.** `complete` is only valid from `SUBMITTED`.
 - **Fixed conversion.** `100 points = $1 USDC = 1,000,000 micro-USDC`.
@@ -135,7 +166,15 @@ The mode depends on configuration.
 
 **On-chain escrow.** Active when both `SOLANA_PROGRAM_ID` and `SOLANA_AUTHORITY_SECRET_KEY` are set. The Anchor program holds the funds, and the backend runs each step as the bounty advances: create, assign (when the accepted contributor has a wallet), approve on merge, cancel. The contributor then signs `claim` from their wallet in the app. If an on-chain step fails, the database change is rolled back and the API returns an error.
 
-**Custodial fallback.** The default when either variable is missing. On merge the backend sends SPL USDC from a treasury key straight to the contributor's wallet. The key comes from `SOLANA_AUTHORITY_SECRET_KEY`, else `SOLANA_TREASURY_KEYPAIR_PATH`, else `SOLANA_TREASURY_PRIVATE_KEY`; with none of them, the backend uses an ephemeral keypair with no funds. If the contributor has no linked wallet, or the transfer fails, the bounty still completes with no `tx_signature` and no error is reported.
+In escrow mode the bounty is `CLAIMABLE` after `approve_claim`, and becomes `CLAIMED` when the contributor reports the claim (`POST /bounties/{id}/claimed`) and the backend finds the on-chain bounty account in the claimed state.
+
+**Custodial fallback.** The default when either variable is missing. On merge the backend records `CLAIMABLE`, then sends SPL USDC from a treasury key straight to the contributor's wallet and waits for confirmation:
+
+- Confirmed: `CLAIMED` with `tx_signature`.
+- Any error (RPC rejection, missing funds, confirmation timeout): `CLAIM_FAILED` with `claim_error`, also logged.
+- No wallet linked, or no treasury key configured: no attempt, the bounty stays `CLAIMABLE`.
+
+The key comes from `SOLANA_AUTHORITY_SECRET_KEY`, else `SOLANA_TREASURY_KEYPAIR_PATH`, else `SOLANA_TREASURY_PRIVATE_KEY`. With none of them, custodial payouts are off; no key is ever generated. In this mode `POST /bounties/{id}/claimed` is refused, since the backend records its own transactions.
 
 ## Commands
 
@@ -173,7 +212,7 @@ Everything lives under `/api/v1`:
 
 Route groups: `auth`, `users`, `projects`, `repositories`, `bounties`, `admin`, `webhooks`. Bounty routes are listed in [`backend/README.md`](backend/README.md).
 
-**GitHub webhook.** To complete bounties on merge, point a repository webhook at `POST /api/v1/webhooks/github` with content type `application/json` and the **Pull requests** and **Issues** events. Use the same secret in GitHub and in `GITHUB_WEBHOOK_SECRET`; unsigned or wrongly signed deliveries are rejected with `403`, and so is every delivery while the secret is unset. Admin approval (`POST /admin/bounties/{id}/review`) also requires the PR to be merged on GitHub; there is no override.
+**GitHub webhook.** To complete bounties on merge, point a repository webhook at `POST /api/v1/webhooks/github` with content type `application/json` and the **Pull requests** and **Issues** events. Use the same secret in GitHub and in `GITHUB_WEBHOOK_SECRET`; unsigned or wrongly signed deliveries are rejected with `403`, and so is every delivery while the secret is unset. Admin approval (`POST /admin/bounties/{id}/review`) also requires the PR to be merged on GitHub; there is no override. Deliveries are recorded by `X-GitHub-Delivery`, so a redelivered event is ignored. A merge whose PR no longer meets the binding rules returns `200` with `not completed: <reason>` and leaves the bounty `SUBMITTED`.
 
 ## Repository layout
 
@@ -183,6 +222,7 @@ greenfield/
 ├── frontend/            # React app (core / infrastructure / presentation)
 ├── contract/            # Anchor escrow program and integration tests
 ├── docker-compose.yml   # Postgres + backend + frontend
+├── CONTRIBUTING.md      # How to contribute (unpaid, volunteer)
 └── FRONTEND-REQUIREMENTS.md
 ```
 
@@ -194,7 +234,8 @@ greenfield/
 - **Frontend shows `Failed to fetch` or a CORS error:** check `VITE_API_URL` and that `curl localhost:8080/api/v1/health` works.
 - **`VITE_*` change has no effect:** restart `npm run dev`. In Docker, rebuild with `--build`.
 - **`/auth/github/login` fails:** the GitHub OAuth variables are empty. Use email and password in development.
-- **Bounty completed with no `tx_signature` (custodial mode):** the contributor has no wallet linked (`PATCH /users/me`), or the transfer failed silently. See [Payouts](#payouts).
+- **Bounty stuck in `CLAIMABLE` (custodial mode):** the contributor has no wallet linked (`PATCH /users/me`), or no treasury key is configured. See [Payouts](#payouts).
+- **Bounty in `CLAIM_FAILED`:** the payout was attempted and failed; `claim_error` on the bounty says why (for example `AccountNotFound` when the treasury has no funds).
 - **`On-chain transaction failed` (escrow mode):** the Solana step was rejected, so the change was rolled back. Check `SOLANA_PROGRAM_ID`, the authority key balance and `SOLANA_RPC_URL`.
 - **Webhook returns `403 Invalid signature`:** `GITHUB_WEBHOOK_SECRET` is empty, or the secret in GitHub differs from it.
 

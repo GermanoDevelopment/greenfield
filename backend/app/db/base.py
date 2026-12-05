@@ -130,6 +130,10 @@ class BountyModel(Base, TimestampMixin):
     escrow_pda: Mapped[str | None] = mapped_column(String(44))
     tx_signature: Mapped[str | None] = mapped_column(String(128), nullable=True)
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    claim_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    payout_lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     project: Mapped[ProjectModel] = relationship(back_populates="bounties")
     repository: Mapped[RepositoryModel | None] = relationship(back_populates="bounties")
@@ -183,3 +187,15 @@ class TrackedIssueModel(Base, TimestampMixin):
     project: Mapped[ProjectModel] = relationship(back_populates="tracked_issues")
     repository: Mapped[RepositoryModel] = relationship(back_populates="tracked_issues")
     bounty: Mapped[BountyModel | None] = relationship(back_populates="tracked_issue")
+
+
+class WebhookDeliveryModel(Base):
+    """Entregas do webhook do GitHub já processadas (idempotência por X-GitHub-Delivery)."""
+
+    __tablename__ = "webhook_deliveries"
+
+    delivery_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
